@@ -18,6 +18,8 @@
 # *.node is exempt: node-pty (a production dependency for terminal
 # emulation) is unpacked by asarUnpack's **/*.node rule, so its native
 # addon is legitimately an ELF in resources/.
+# hud-modifier-monitor is exempt: upstream's passive X11 XI2 hotkey helper
+# compiled from apps/desktop/electron/native/hud-modifier-monitor-x11.c.
 set -euo pipefail
 
 ROOT="${1:-}"
@@ -60,6 +62,7 @@ if command -v file >/dev/null 2>&1; then
   while IFS= read -r -d '' f; do
     case "$f" in
       *.node) continue ;;
+      */dist/native/linux-*/hud-modifier-monitor) continue ;;
     esac
     if file -b "$f" | grep -q 'ELF'; then
       echo "REJECT $f (ELF binary)" >&2

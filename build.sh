@@ -317,7 +317,7 @@ fetch_source() {
     # One request, blobs included. $TAG is a tag for the release channel and a
     # bare sha for nightly; github.com serves both (allowReachableSHA1InWant).
     if git -C "$SRC" fetch --depth 1 --force origin "$TAG" \
-       && git -C "$SRC" checkout --detach FETCH_HEAD; then
+       && git -C "$SRC" checkout --force --detach FETCH_HEAD; then
       return 0
     fi
     if [ "$attempt" -ge "$max" ]; then
@@ -333,15 +333,94 @@ fetch_source() {
   done
 }
 fetch_source
-git -C "$SRC" clean -xdf -e node_modules -e apps/desktop/node_modules
+git -C "$SRC" clean -xdf -e node_modules -e apps/desktop/node_modules -e apps/shared/node_modules -e .cache
+
+# ------------------------------------------------------------- toolchain ----
+# Resolve host Python (on Windows Git Bash, `python3` can be the Store stub
+# while `python` is the real interpreter). Used both to bootstrap upstream's
+# pinned Node/pnpm via `pm` and as $HERMES_PYTHON for prepare_dmgbuild.py.
+resolve_python() {
+  if [ "$PLATFORM" = win ]; then
+    command -v python 2>/dev/null || command -v python3 2>/dev/null || true
+  else
+    command -v python3 2>/dev/null || command -v python 2>/dev/null || true
+  fi
+}
+
+if [ -z "${HERMES_PYTHON:-}" ]; then
+  HERMES_PYTHON="$(resolve_python)"
+  [ -n "$HERMES_PYTHON" ] && export HERMES_PYTHON
+fi
+
+# Upstream migrated from npm to pnpm + Node >= 26, pinned in pm/lock.json, and
+# enforces the exact pnpm version in package.json's preinstall hook and
+# scripts/build/node-deps.mjs. Bootstrap the exact pinned Node + pnpm straight
+# from upstream's stdlib-only `pm` module so we never drift when upstream bumps
+# its pins. Fall back to npm for older tags that predate pnpm-lock.yaml.
+PM=npm
+bootstrap_toolchain() {
+  local py="${HERMES_PYTHON:-}"
+  [ -n "$py" ] || { echo "ERROR: python3 is required to bootstrap upstream's pinned Node/pnpm toolchain" >&2; return 1; }
+  local attempt=1 max=4 delay=15 dirs_file="$WORK/pm-toolchain-dirs.txt"
+  while true; do
+    if "$py" - "$SRC" "$WORK/pm-tools" "$WORK/pm-cache" "$dirs_file" <<'PY'
+import contextlib, sys
+from pathlib import Path
+
+src, out, cache, dirs_file = (Path(p).resolve() for p in sys.argv[1:5])
+sys.path.insert(0, str(src))
+import pm
+from pm.paths import lockfile_path
+
+target = pm.current_target()
+with contextlib.redirect_stdout(sys.stderr):
+    store = pm.prepare_tools(["node", "pnpm"], out=out, target=target, cache=cache)
+lock = pm.Lockfile(lockfile_path())
+dirs = []
+for name in ("node", "pnpm"):
+    pkg = pm.get_package(name)
+    ver = lock.version(name)
+    binary = pkg.binary(store / pkg.store_entry(ver, target), target)
+    if binary is None:
+        raise RuntimeError(f"pm tool {name} {ver} has no binary for {target}")
+    dirs.append(str(binary.parent))
+Path(dirs_file).write_text("\n".join(dirs) + "\n", encoding="utf-8")
+PY
+    then
+      local d
+      while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        if [ "$PLATFORM" = win ] && command -v cygpath >/dev/null 2>&1; then
+          d="$(cygpath -u "$d")"
+        fi
+        PATH="$d:$PATH"
+      done < "$dirs_file"
+      export PATH
+      echo "==> toolchain: node $(node -v), pnpm $(pnpm --version)"
+      return 0
+    fi
+    if [ "$attempt" -ge "$max" ]; then
+      echo "ERROR: failed to bootstrap pinned Node/pnpm toolchain after $max attempts" >&2
+      return 1
+    fi
+    echo "==> toolchain bootstrap failed (attempt $attempt/$max) — retrying in ${delay}s" >&2
+    sleep "$delay"
+    delay=$((delay * 2))
+    attempt=$((attempt + 1))
+  done
+}
+
+if [ -f "$SRC/pnpm-lock.yaml" ]; then
+  PM=pnpm
+  bootstrap_toolchain
+fi
 
 # ------------------------------------------------------------------ deps ----
-# Retry: `npm ci` here is not just a registry fetch. Electron's postinstall
-# (`node install.js`) downloads the ~100MB Electron binary from a separate
-# host, and that host returns 5xx often enough to break a build on its own:
+# Retry: installing deps also downloads the ~100MB Electron binary from a
+# separate host, and that host returns 5xx often enough to break a build on its
+# own:
 #
-#   npm error command sh -c node install.js
-#   npm error HTTPError: Response code 504 (Gateway Time-out)
+#   HTTPError: Response code 504 (Gateway Time-out)
 #
 # Nothing about that is our tree, and the next attempt normally succeeds — the
 # same shape as the upstream-clone 429s and the keychain race, both of which
@@ -350,14 +429,24 @@ git -C "$SRC" clean -xdf -e node_modules -e apps/desktop/node_modules
 install_deps() {
   local attempt=1 max=4 delay=15
   while true; do
-    if ( cd "$SRC" && npm ci --no-audit --no-fund ); then
-      return 0
+    if [ "$PM" = pnpm ]; then
+      # Upstream's node-deps.mjs runs `pnpm install --frozen-lockfile
+      # --trust-lockfile --filter {./apps/desktop}...` and explicitly prepares
+      # the locked Electron runtime (pnpm allowBuilds skips Electron's own
+      # install script).
+      if ( cd "$SRC" && node scripts/build/node-deps.mjs --source "$SRC" --workspace apps/desktop ); then
+        return 0
+      fi
+    else
+      if ( cd "$SRC" && npm ci --no-audit --no-fund ); then
+        return 0
+      fi
     fi
     if [ "$attempt" -ge "$max" ]; then
-      echo "ERROR: npm ci failed after $max attempts" >&2
+      echo "ERROR: dependency install failed after $max attempts" >&2
       return 1
     fi
-    echo "==> npm ci failed (attempt $attempt/$max) — retrying in ${delay}s" >&2
+    echo "==> dependency install failed (attempt $attempt/$max) — retrying in ${delay}s" >&2
     sleep "$delay"
     delay=$((delay * 2))
     attempt=$((attempt + 1))
@@ -414,6 +503,11 @@ fi
 # extraResources is appended to, not replaced: the old -c.extraResources=LICENSE
 # flag clobbered upstream's own entries.
 cd "$SRC/apps/desktop"
+
+# Build the desktop bundle before appending the packaging overlay to
+# electron-builder.config.cjs so write-build-stamp.mjs sees a clean checkout.
+"$PM" run build
+
 cat >> electron-builder.config.cjs <<'JS'
 
 // ---- hermes-desktop-client overlay (appended by build.sh) ----
@@ -432,20 +526,10 @@ JS
 export HDC_PKG="$PKG" HDC_HOMEPAGE="$UPSTREAM_WEB" HDC_REPOSITORY="$SELF_WEB"
 [ "$PLATFORM" = linux ] && export HDC_LINUX_ICON=build-icons
 
-# The mac packaging tools fetch dmgbuild through upstream's `pm` package
-# (prepare_dmgbuild.py), launched via $HERMES_PYTHON and nothing else:
-#
-#   Error: Set HERMES_PYTHON to the prepared build interpreter
-#
-# Upstream CI gets one from its setup-pm action. pm bootstraps on the
-# standard library alone, so the runner's own python3 serves.
 if [ "$PLATFORM" = mac ] && [ -z "${HERMES_PYTHON:-}" ]; then
-  HERMES_PYTHON="$(command -v python3)" \
-    || { echo "ERROR: python3 is required to prepare dmgbuild" >&2; exit 1; }
-  export HERMES_PYTHON
+  echo "ERROR: python3 is required to prepare dmgbuild" >&2
+  exit 1
 fi
-
-npm run build
 
 # Native deps, staged outside the source tree. Given arch flags, upstream's
 # runner stages into apps/desktop/build/native-deps-<target>, which its own
@@ -466,10 +550,17 @@ done
 run_builder() {
   local arch
   for arch in "${ARCHES[@]}"; do
-    npm run builder -- "${TARGETS[@]}" "--$arch" \
-      --native-deps "$WORK/native-deps-$NODE_PLATFORM-$arch" \
-      --publish never \
-      -c.extraMetadata.version="$VER" || return 1
+    if [ "$PM" = pnpm ]; then
+      pnpm run builder "${TARGETS[@]}" "--$arch" \
+        --native-deps "$WORK/native-deps-$NODE_PLATFORM-$arch" \
+        --publish never \
+        -c.extraMetadata.version="$VER" || return 1
+    else
+      npm run builder -- "${TARGETS[@]}" "--$arch" \
+        --native-deps "$WORK/native-deps-$NODE_PLATFORM-$arch" \
+        --publish never \
+        -c.extraMetadata.version="$VER" || return 1
+    fi
   done
 }
 
@@ -527,10 +618,17 @@ done
 # tree as-is into the nsis installer install.ps1 downloads; it is the upstream
 # pinned electron-builder, reading the same (overlaid) config.
 if [ "$PLATFORM" = win ]; then
-  npx --no-install electron-builder \
-    --prepackaged release/win-unpacked --win nsis --x64 \
-    --config electron-builder.config.cjs --publish never \
-    -c.extraMetadata.version="$VER"
+  if [ "$PM" = pnpm ]; then
+    pnpm exec electron-builder \
+      --prepackaged release/win-unpacked --win nsis --x64 \
+      --config electron-builder.config.cjs --publish never \
+      -c.extraMetadata.version="$VER"
+  else
+    npx --no-install electron-builder \
+      --prepackaged release/win-unpacked --win nsis --x64 \
+      --config electron-builder.config.cjs --publish never \
+      -c.extraMetadata.version="$VER"
+  fi
 fi
 
 # --------------------------------------------------------------- collect ----
@@ -662,7 +760,15 @@ if [ "$PLATFORM" = mac ] && [ "$SIGNED" = 1 ]; then
   IDENTITY="$(signing_identity)"
   [ -n "$IDENTITY" ] || { echo "ERROR: no Developer ID Application identity found" >&2; exit 1; }
   for dmg in "$OUT"/*.dmg; do
-    notarize_dmg "$dmg" "$IDENTITY"
+    # Upstream's artifactBuildCompleted hook (scripts/notarize-dmg.mjs) now
+    # signs, notarizes, and staples the DMG when APPLE_NOTARY_PROFILE is set.
+    # Avoid a redundant second notarization if the ticket is already stapled;
+    # verify_dmg below still checks every layer end to end.
+    if xcrun stapler validate "$dmg" >/dev/null 2>&1; then
+      echo "==> $(basename "$dmg"): already signed, notarized, and stapled by builder hook"
+    else
+      notarize_dmg "$dmg" "$IDENTITY"
+    fi
   done
   for dmg in "$OUT"/*.dmg; do
     verify_dmg "$dmg" || { echo "ERROR: notarization gate failed" >&2; exit 1; }
