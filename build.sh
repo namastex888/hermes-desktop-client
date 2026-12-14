@@ -521,6 +521,16 @@ cat >> electron-builder.config.cjs <<'JS'
   })
   config.extraResources = [...(config.extraResources || []), 'LICENSE']
   if (env.HDC_LINUX_ICON) config.linux = { ...config.linux, icon: env.HDC_LINUX_ICON }
+  if (process.platform === 'win32') {
+    // electron-builder 27.0.0-alpha.6 launches its NSIS 3.12 bundle through
+    // makensis.cmd. With cross-spawn >=7.1.0 (upstream's lockfile moved from
+    // 7.0.6 to 7.1.2 in v1.0.0), cmd.exe rewrites the embedded quotes in
+    // -XVIAddVersionKey/-XOutFile args, so makensis fails with
+    // "unterminated string parsing line at <command line>:42".
+    // The legacy toolset runs Bin/makensis.exe directly and avoids cmd.exe.
+    // Drop this pin once upstream electron-builder ships #10676.
+    config.toolsets = { ...(config.toolsets || {}), nsis: '0.0.0' }
+  }
 }
 JS
 export HDC_PKG="$PKG" HDC_HOMEPAGE="$UPSTREAM_WEB" HDC_REPOSITORY="$SELF_WEB"
