@@ -1,20 +1,21 @@
 # hermes-desktop-client
 
-Unofficial **client-only** Linux packaging of the [Hermes Agent](https://github.com/NousResearch/hermes-agent) desktop app.
+Unofficial **client-only** builds of the [Hermes Agent](https://github.com/NousResearch/hermes-agent) desktop app for Linux, macOS and Windows.
 
-Nous Research ships `.exe` and `.dmg`, but no Linux package. The official Linux
-route installs the full agent — Python venv, gateway, server — even if all you
-want is the desktop client talking to a backend somewhere else.
+The [official app](https://hermesagent.com/desktop) carries the agent too:
+Python, gateway and server. That is more than you need when all you want is the
+desktop client talking to a backend somewhere else.
 
-This builds a `.deb` containing **the Electron client and nothing else**, and
-lets `apt` handle updates.
+These builds hold **the Electron client and nothing else**. Each release has a
+`.deb`, an `AppImage`, a `.dmg` for each Mac processor and an `.exe`. To update,
+run the install command again.
 
 | | official install | this |
 |---|---|---|
 | Python / venv | yes | **no** |
 | gateway / server | yes | **no** |
 | installed size | GBs | ~334 MB |
-| updates | in-app updater | `apt upgrade` |
+| updates | in-app updater | the install command |
 
 ## Install
 
@@ -63,7 +64,7 @@ with a clear message rather than fetching the wrong one.
 
 | channel | tag | built from | contents |
 | --- | --- | --- | --- |
-| stable (mirror) | `vYYYY.M.D` | the matching upstream **tag** | Linux, macOS, Windows |
+| stable (mirror) | `vX.Y.Z` | the matching upstream **tag** | Linux, macOS, Windows |
 | stable (from main) | `main-YYYY.M.D` | upstream **`main`** at dispatch time | Linux, macOS, Windows |
 | nightly | `nightly` | upstream **`main`**, daily | Linux, macOS |
 
@@ -77,7 +78,7 @@ gh workflow run release.yml -f upstream_ref=main
 
 That builds all three platforms, publishes as `main-<date>` and marks it
 **Latest**, so `install.sh` resolves it by default. The `main-` prefix cannot
-collide with upstream's `vYYYY.M.D` tags, so the tag mirror keeps working
+collide with upstream's `vX.Y.Z` tags, so the tag mirror keeps working
 untouched.
 
 ### Signing and notarization
@@ -123,11 +124,10 @@ Every release also carries a `SHA256SUMS` manifest covering all of its assets;
 
 [att]: https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds
 
-## Why upstream has no .deb
+## How the .deb is built
 
-`apps/desktop/package.json` already configures a `deb` target, but omits the
-`homepage` field that electron-builder's fpm target requires — so the Linux
-build fails while macOS and Windows succeed. This repo injects that field at
+`apps/desktop/package.json` has a `deb` target, but not the `homepage` field
+that electron-builder's fpm target requires. This repo injects that field at
 build time.
 
 ## Design
@@ -136,7 +136,7 @@ build time.
   verbatim. All packaging metadata is injected via `electron-builder` CLI
   flags, so there is no diff to rebase and nothing to maintain when upstream
   moves.
-- **Version mirrors the upstream release tag** (`v2026.7.20` → `2026.7.20`).
+- **Version mirrors the upstream release tag** (`v1.1.2` → `1.1.2`).
 - **`productName` stays `Hermes`**, so config lives in `~/.config/Hermes` —
   identical to any other install.
 - **Build gate.** The build fails if any Python, venv, or server file lands in
@@ -147,7 +147,7 @@ build time.
 
 ```sh
 ./build.sh              # latest upstream release
-./build.sh v2026.7.20   # a specific tag
+./build.sh v1.1.2       # a specific tag
 ```
 
 Needs `node`, `npm`, `git`, `dpkg-deb`, and `gh` (only to resolve "latest").
